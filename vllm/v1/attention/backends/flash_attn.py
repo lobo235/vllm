@@ -44,6 +44,9 @@ from vllm.v1.attention.ops.dcp import (
     dcp_a2a_lse_reduce,
 )
 from vllm.v1.attention.ops.merge_attn_states import merge_attn_states
+from vllm.v1.attention.ops.triton_reshape_and_cache_flash import (
+    triton_reshape_and_cache_flash,
+)
 from vllm.v1.worker.workspace import current_workspace_manager
 
 if is_flash_attn_varlen_func_available():
@@ -1539,13 +1542,41 @@ class FlashAttentionImpl(AttentionImpl):
         # (B, H, N, 2*D) -> ((B, N, H, D), (B, N, H, D))
         key_cache, value_cache = kv_cache.transpose(1, 2).split(self.head_size, dim=-1)
 
-        # Reshape the input keys and values and store them in the cache.
         # Skip this if sharing KV cache with an earlier attention layer.
         # NOTE(woosuk): Here, key and value are padded while slot_mapping is
         # not padded. However, we don't need to do key[:num_actual_tokens]
         # and value[:num_actual_tokens] because the reshape_and_cache_flash
         # op uses the slot_mapping's shape to determine the number of
         # actual tokens.
+        if not is_flash_attn_varlen_func_available():
+            # `reshape_and_cache_flash` is imported only when the flash-attn
+            # symbol exists, so on a backend that does not have one (ROCm
+            # without upstream flash-attn, measured on gfx1201) this method
+            # used to raise NameError before writing anything. That took out
+            # every speculator whose draft keeps its own KV cache, since the
+            # draft cannot propose a token until its own cache is written.
+            #
+            # `triton_reshape_and_cache_flash` is the same write in Triton and
+            # is already the write path of the ROCm and Triton attention
+            # backends. It needs the 3-D (tokens, heads, head_size) input form
+            # and reads the plane strides off the two views above, so the
+            # interleaved layout needs no unpacking: K and V differ only by the
+            # views' storage offset.
+            if key.dim() == 2:
+                key = key.unflatten(-1, (key_cache.shape[2], self.head_size))
+                value = value.unflatten(-1, (value_cache.shape[2], self.head_size))
+            triton_reshape_and_cache_flash(
+                key,
+                value,
+                key_cache,
+                value_cache,
+                slot_mapping,
+                self.kv_cache_dtype,
+                layer._k_scale,
+                layer._v_scale,
+            )
+            return
+
         reshape_and_cache_flash(
             key,
             value,
